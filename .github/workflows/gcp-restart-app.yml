@@ -1,0 +1,144 @@
+name: GCP Restart Application
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: sbm-gcp-app
+  cancel-in-progress: false
+
+env:
+  PROJECT_ID: ${{ vars.GCP_PROJECT_ID }}
+  REGION: ${{ vars.GCP_REGION || 'europe-west1' }}
+  ZONE: ${{ vars.GCP_ZONE || 'europe-west1-b' }}
+  INSTANCE_NAME: ${{ vars.GCP_APP_INSTANCE || 'app-server' }}
+  INSTANCE_USER: ${{ vars.GCP_INSTANCE_USER || 'ubuntu' }}
+
+jobs:
+  restart:
+    name: Recreate application containers
+    runs-on: ubuntu-24.04
+    env:
+      WIF_PROVIDER: ${{ secrets.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+      WIF_SERVICE_ACCOUNT: ${{ secrets.GCP_SERVICE_ACCOUNT }}
+      CREDENTIALS_JSON: ${{ secrets.GCP_CREDENTIALS_JSON }}
+    steps:
+      - name: Check GCP credentials
+        id: auth
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -n "$WIF_PROVIDER" && -n "$WIF_SERVICE_ACCOUNT" ]]; then
+            echo "method=wif" >> "$GITHUB_OUTPUT"
+          elif [[ -n "$CREDENTIALS_JSON" ]]; then
+            echo "method=json" >> "$GITHUB_OUTPUT"
+          else
+            echo "Configure GCP Workload Identity Federation or GCP_CREDENTIALS_JSON." >&2
+            exit 1
+          fi
+
+      - name: Authenticate to GCP with Workload Identity Federation
+        if: ${{ steps.auth.outputs.method == 'wif' }}
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ secrets.GCP_SERVICE_ACCOUNT }}
+
+      - name: Authenticate to GCP with JSON credentials
+        if: ${{ steps.auth.outputs.method == 'json' }}
+        uses: google-github-actions/auth@v2
+        with:
+          credentials_json: ${{ secrets.GCP_CREDENTIALS_JSON }}
+
+      - name: Setup gcloud CLI
+        uses: google-github-actions/setup-gcloud@v2
+        with:
+          project_id: ${{ env.PROJECT_ID }}
+
+      - name: Recreate APIs and frontend
+        shell: bash
+        run: |
+          set -euo pipefail
+          gcloud config set project "$PROJECT_ID"
+          gcloud compute ssh "${INSTANCE_USER}@${INSTANCE_NAME}" \
+            --project="$PROJECT_ID" \
+            --zone="$ZONE" \
+            --tunnel-through-iap \
+            --quiet \
+            --ssh-flag="-o StrictHostKeyChecking=accept-new" \
+            --ssh-flag="-o UserKnownHostsFile=/dev/null" \
+            --command='set -euo pipefail
+              cd /opt/sbm/deploy
+              if sudo docker compose version >/dev/null 2>&1; then
+                COMPOSE="sudo docker compose"
+              elif sudo docker-compose version >/dev/null 2>&1; then
+                COMPOSE="sudo docker-compose"
+              else
+                echo "Docker Compose is not installed." >&2
+                exit 1
+              fi
+              $COMPOSE --env-file .env -f docker-compose.yml up -d --force-recreate --no-deps --wait --wait-timeout 240 auth-api bpr-api restaurant-api cash-close-reader frontend
+              $COMPOSE --env-file .env -f docker-compose.yml ps auth-api bpr-api restaurant-api cash-close-reader frontend'
+
+      - name: Recreate grocery API on its dedicated VM
+        shell: bash
+        run: |
+          set -euo pipefail
+          gcloud compute ssh "${INSTANCE_USER}@sbm-grocery-server" \
+            --project="$PROJECT_ID" \
+            --zone="$ZONE" \
+            --tunnel-through-iap \
+            --quiet \
+            --command='set -euo pipefail
+              cd /opt/sbm/grocery/deploy
+              sudo docker compose --env-file .env -f docker-compose.yml up -d --force-recreate --no-deps grocery-api cash-close-reader
+              sudo docker compose --env-file .env -f docker-compose.yml ps grocery-api cash-close-reader'
+
+      - name: Verify application health
+        shell: bash
+        env:
+          PUBLIC_DOMAIN_OVERRIDE: ${{ vars.GCP_PUBLIC_DOMAIN }}
+          VM_IP_FALLBACK: ${{ vars.GCP_VM_IP }}
+        run: |
+          set -euo pipefail
+          public_domain="$PUBLIC_DOMAIN_OVERRIDE"
+          if [[ -z "$public_domain" ]]; then
+            public_domain="$(gcloud compute instances describe "$INSTANCE_NAME" \
+              --zone="$ZONE" \
+              --format='value(networkInterfaces[0].accessConfigs[0].natIP)' 2>/dev/null || true)"
+          fi
+          if [[ -z "$public_domain" ]]; then
+            public_domain="$VM_IP_FALLBACK"
+          fi
+          if [[ -z "$public_domain" ]]; then
+            echo "Could not resolve the public domain or VM IP for health checks." >&2
+            exit 1
+          fi
+          for path in /health/auth /health/bpr /health/restaurant /health/grocery; do
+            echo "Checking https://${public_domain}${path}..."
+            response_file="$(mktemp)"
+            status="000"
+            for attempt in $(seq 1 24); do
+              status="$(curl --silent --show-error --insecure --connect-timeout 10 --max-time 20 \
+                --output "$response_file" --write-out '%{http_code}' \
+                "https://${public_domain}${path}" 2>/dev/null || true)"
+              if [[ "$status" =~ ^2[0-9][0-9]$ ]]; then
+                cat "$response_file"
+                break
+              fi
+              echo "${path} returned HTTP ${status} (attempt ${attempt}/24). Retrying in 10s..." >&2
+              if [[ "$attempt" -eq 24 ]]; then
+                echo "Health check failed for ${path}; last response:" >&2
+                cat "$response_file" >&2 || true
+                rm -f "$response_file"
+                exit 1
+              fi
+              sleep 10
+            done
+            rm -f "$response_file"
+            echo
+          done

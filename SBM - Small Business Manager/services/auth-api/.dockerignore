@@ -1,0 +1,8 @@
+# Exclude local build artifacts that contain Windows-specific paths
+bin/
+obj/
+
+# Exclude local user secrets and IDE files
+*.user
+.vs/
+*.suo

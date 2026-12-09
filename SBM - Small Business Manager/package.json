@@ -1,0 +1,13 @@
+{
+  "name": "sbm---small-business-manager",
+  "version": "1.0.0",
+  "description": "A multi-tenant web platform for managing small businesses in your city.\r It is designed to be modular: each business type (bakery, barbershop, etc.)\r is an isolated \"app\" within the platform, with its own database and API.",
+  "main": "index.js",
+  "scripts": {
+    "test": "echo \"Error: no test specified\" && exit 1"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "type": "commonjs"
+}

@@ -1,0 +1,42 @@
+node_modules/
+dist/
+/SBM - Small Business Manager/.env
+
+# Terraform local state and working directories
+**/.terraform/*
+*.tfstate
+*.tfstate.*
+*.tfplan
+crash.log
+crash.*.log
+
+# .NET build outputs
+**/bin/
+**/obj/
+**/.vs/
+**/.codex-presentation-build/
+**/output/
+**/dist/
+**/coverage/
+**/node_modules/
+**/*.log
+**/build_err.txt
+**/.env
+**/.env.*
+!**/.env.example
+*.suo
+*.vsidx
+.oss-clean/
+# Local build, IDE, and generated artifacts
+**/bin/
+**/obj/
+**/.vs/
+**/.codex-presentation-build/
+**/output/
+**/dist/
+**/coverage/
+**/*.log
+**/.env
+**/.env.*
+!**/.env.example
+

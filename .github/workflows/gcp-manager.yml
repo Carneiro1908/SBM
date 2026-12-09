@@ -1,0 +1,51 @@
+name: GCP Manager
+
+# Workflow manual que orquestra os outros dois.
+# Open Actions > GCP Manager > Run workflow and select an operation.
+
+on:
+  workflow_dispatch:
+    inputs:
+      action:
+        description: "O que executar?"
+        type: choice
+        required: true
+        default: infra-and-app
+        options:
+          - infra-and-app   # 1) infraestrutura, 2) deploy do app
+          - infra-only      # apenas Terraform
+          - app-only        # apenas build + deploy do app
+
+permissions:
+  contents: read
+
+# Grupo próprio; os workflows chamados já têm seus grupos
+# (sbm-gcp-state e sbm-gcp-app), que continuam serializando as execuções.
+concurrency:
+  group: sbm-gcp-manager
+  cancel-in-progress: false
+
+jobs:
+  infra:
+    name: Infrastructure
+    if: ${{ inputs.action == 'infra-only' || inputs.action == 'infra-and-app' }}
+    uses: ./.github/workflows/gcp-infrastructure.yml
+    secrets: inherit
+    permissions:
+      contents: read
+      id-token: write
+
+  app:
+    name: Application
+    needs: infra
+    # `always()` é necessário para o job rodar quando `infra` foi pulado (app-only).
+    # Se `infra` falhar ou for cancelado, o deploy NÃO roda.
+    if: >-
+      ${{ always() && !cancelled()
+      && (inputs.action == 'app-only' || inputs.action == 'infra-and-app')
+      && (needs.infra.result == 'success' || needs.infra.result == 'skipped') }}
+    uses: ./.github/workflows/gcp-deploy.yml
+    secrets: inherit
+    permissions:
+      contents: read
+      id-token: write

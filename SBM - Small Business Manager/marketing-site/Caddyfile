@@ -1,0 +1,4 @@
+{$SBM_SITE_DOMAIN} {
+	encode zstd gzip
+	reverse_proxy sbm-marketing-site:80
+}

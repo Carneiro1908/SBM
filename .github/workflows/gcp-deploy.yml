@@ -1,0 +1,529 @@
+name: GCP Application
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sbm-gcp-app
+  cancel-in-progress: false
+
+env:
+  PROJECT_ID: ${{ vars.GCP_PROJECT_ID }}
+  REGION: ${{ vars.GCP_REGION || 'europe-west1' }}
+  ZONE: ${{ vars.GCP_ZONE || 'europe-west1-b' }}
+  AR_HOST: europe-west1-docker.pkg.dev
+  AR_REPO: ${{ vars.GCP_ARTIFACT_REPOSITORY || 'sbm-repo' }}
+  INSTANCE_NAME: ${{ vars.GCP_APP_INSTANCE || 'app-server' }}
+  INSTANCE_USER: ${{ vars.GCP_INSTANCE_USER || 'ubuntu' }}
+
+jobs:
+  # Secrets cannot be referenced directly in `if:`. This job reads them through
+  # environment variables and exposes only boolean outputs.
+  preflight:
+    name: Check GCP credentials
+    runs-on: ubuntu-24.04
+    outputs:
+      enabled: ${{ steps.check.outputs.enabled }}
+      method: ${{ steps.check.outputs.method }}
+    env:
+      WIF_PROVIDER: ${{ secrets.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+      WIF_SERVICE_ACCOUNT: ${{ secrets.GCP_SERVICE_ACCOUNT }}
+      CREDENTIALS_JSON: ${{ secrets.GCP_CREDENTIALS_JSON }}
+    steps:
+      - name: Detect auth method
+        id: check
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -n "${WIF_PROVIDER}" && -n "${WIF_SERVICE_ACCOUNT}" ]]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+            echo "method=wif" >> "$GITHUB_OUTPUT"
+          elif [[ -n "${CREDENTIALS_JSON}" ]]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+            echo "method=json" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "method=none" >> "$GITHUB_OUTPUT"
+            echo "::notice::No GCP credentials configured; publish/deploy will be skipped."
+          fi
+
+  validate:
+    name: Validate, Test & Pre-Build
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: "SBM - Small Business Manager/frontend/package-lock.json"
+
+      - name: Test and build frontend
+        working-directory: "SBM - Small Business Manager/frontend"
+        shell: bash
+        run: |
+          npm ci
+          npm test
+          npm run build
+
+      - name: Validate GCP Docker Compose
+        shell: bash
+        run: >-
+          docker compose
+          --env-file "SBM - Small Business Manager/infrastructure/gcp/deploy/.env.example"
+          -f "SBM - Small Business Manager/infrastructure/gcp/deploy/docker-compose.yml"
+          config --quiet
+
+      - name: Validate isolated grocery Docker Compose
+        shell: bash
+        run: >-
+          docker compose
+          --env-file "SBM - Small Business Manager/infrastructure/gcp/grocery/deploy/.env.example"
+          -f "SBM - Small Business Manager/infrastructure/gcp/grocery/deploy/docker-compose.yml"
+          config --quiet
+
+      - name: Setup .NET 10
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+
+      - name: Test services
+        shell: bash
+        run: dotnet test "SBM - Small Business Manager/services/tests/SBM.ServiceTests.csproj" --configuration Release
+
+      - name: Build APIs
+        shell: bash
+        run: |
+          dotnet build "SBM - Small Business Manager/services/auth-api/SBM.AuthApi.csproj" --configuration Release
+          dotnet build "SBM - Small Business Manager/services/bpr-api/SBM.BprApi.csproj" --configuration Release
+          dotnet build "SBM - Small Business Manager/services/restaurant-api/SBM.RestaurantApi.csproj" --configuration Release
+
+  publish:
+    name: Build & Push Images (${{ matrix.service.name }})
+    needs: [validate, preflight]
+    if: ${{ github.event_name != 'pull_request' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && needs.preflight.outputs.enabled == 'true' }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write
+    strategy:
+      fail-fast: false
+      matrix:
+        service:
+          - name: sbm-frontend
+            context: "SBM - Small Business Manager/frontend"
+          - name: sbm-auth-api
+            context: "SBM - Small Business Manager/services/auth-api"
+          - name: sbm-bpr-api
+            context: "SBM - Small Business Manager/services/bpr-api"
+          - name: sbm-restaurant-api
+            context: "SBM - Small Business Manager/services/restaurant-api"
+          - name: sbm-grocery-api
+            context: "SBM - Small Business Manager/services/bpr-api"
+          - name: sbm-cash-close-reader
+            context: "SBM - Small Business Manager/services/cash-close-reader"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Authenticate to GCP with WIF
+        if: ${{ needs.preflight.outputs.method == 'wif' }}
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ secrets.GCP_SERVICE_ACCOUNT }}
+
+      - name: Authenticate to GCP with JSON credentials
+        if: ${{ needs.preflight.outputs.method == 'json' }}
+        uses: google-github-actions/auth@v2
+        with:
+          credentials_json: ${{ secrets.GCP_CREDENTIALS_JSON }}
+
+      - name: Setup gcloud CLI
+        uses: google-github-actions/setup-gcloud@v2
+        with:
+          project_id: ${{ env.PROJECT_ID }}
+
+      - name: Configure Docker for Artifact Registry
+        shell: bash
+        run: gcloud auth configure-docker "${AR_HOST}" --quiet
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build and push ${{ matrix.service.name }} image
+        uses: docker/build-push-action@v6
+        with:
+          context: ${{ matrix.service.context }}
+          push: true
+          tags: |
+            ${{ env.AR_HOST }}/${{ env.PROJECT_ID }}/${{ env.AR_REPO }}/${{ matrix.service.name }}:${{ github.sha }}
+            ${{ env.AR_HOST }}/${{ env.PROJECT_ID }}/${{ env.AR_REPO }}/${{ matrix.service.name }}:latest
+          cache-from: type=gha,scope=${{ matrix.service.name }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.service.name }}
+
+  deploy:
+    name: Deploy to GCP Compute Engine
+    needs: [preflight, publish]
+    if: ${{ github.event_name != 'pull_request' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && needs.preflight.outputs.enabled == 'true' }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      AUTH_DB_USER: ${{ secrets.AUTH_DB_USER }}
+      AUTH_DB_PASSWORD: ${{ secrets.AUTH_DB_PASSWORD }}
+      BAKERY_DB_USER: ${{ secrets.BAKERY_DB_USER }}
+      BAKERY_DB_PASSWORD: ${{ secrets.BAKERY_DB_PASSWORD }}
+      RESTAURANT_DB_USER: ${{ secrets.RESTAURANT_DB_USER }}
+      RESTAURANT_DB_PASSWORD: ${{ secrets.RESTAURANT_DB_PASSWORD }}
+      JWT_SECRET: ${{ secrets.JWT_SECRET }}
+      SBM_ADMIN_EMAIL: ${{ secrets.SBM_ADMIN_EMAIL }}
+      SBM_ADMIN_FULL_NAME: ${{ secrets.SBM_ADMIN_FULL_NAME }}
+      SBM_ADMIN_PASSWORD: ${{ secrets.SBM_ADMIN_PASSWORD }}
+      SBM_TEST_EMAIL: ${{ secrets.SBM_TEST_EMAIL }}
+      SBM_TEST_FULL_NAME: ${{ secrets.SBM_TEST_FULL_NAME }}
+      SBM_TEST_PASSWORD: ${{ secrets.SBM_TEST_PASSWORD }}
+      PUBLIC_DOMAIN_OVERRIDE: ${{ vars.GCP_PUBLIC_DOMAIN }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Authenticate to GCP with WIF
+        if: ${{ needs.preflight.outputs.method == 'wif' }}
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ secrets.GCP_SERVICE_ACCOUNT }}
+
+      - name: Authenticate to GCP with JSON credentials
+        if: ${{ needs.preflight.outputs.method == 'json' }}
+        uses: google-github-actions/auth@v2
+        with:
+          credentials_json: ${{ secrets.GCP_CREDENTIALS_JSON }}
+
+      - name: Setup gcloud CLI
+        uses: google-github-actions/setup-gcloud@v2
+        with:
+          project_id: ${{ env.PROJECT_ID }}
+
+      - name: Resolve instance address
+        id: target
+        shell: bash
+        env:
+          VM_IP_FALLBACK: ${{ vars.GCP_VM_IP }}
+        run: |
+          set -euo pipefail
+          gcloud config set project "$PROJECT_ID"
+          # Resolve the current VM address first, then the reserved address,
+          # and finally the GCP_VM_IP repository variable.
+          static_ip="$(gcloud compute instances describe "$INSTANCE_NAME" \
+            --zone="$ZONE" \
+            --format='value(networkInterfaces[0].accessConfigs[0].natIP)' 2>/dev/null || true)"
+          if [[ -z "$static_ip" ]]; then
+            static_ip="$(gcloud compute addresses describe app-static-ip \
+              --region="$REGION" \
+              --format='value(address)' 2>/dev/null || true)"
+          fi
+          if [[ -z "$static_ip" ]]; then
+            static_ip="${VM_IP_FALLBACK:-}"
+            [[ -n "$static_ip" ]] && echo "::warning::Using GCP_VM_IP fallback: $static_ip"
+          fi
+          if [[ -z "$static_ip" && -z "${PUBLIC_DOMAIN_OVERRIDE:-}" ]]; then
+            echo "Could not resolve the VM IP (no GCP address, no GCP_VM_IP, no GCP_PUBLIC_DOMAIN)." >&2
+            exit 1
+          fi
+          public_domain="${PUBLIC_DOMAIN_OVERRIDE:-$static_ip}"
+          echo "static_ip=$static_ip" >> "$GITHUB_OUTPUT"
+          echo "public_domain=$public_domain" >> "$GITHUB_OUTPUT"
+
+      # Keep GCP_VM_IP synchronized with the current VM address.
+      # Requires REPO_VARIABLES_TOKEN with repository variable write access.
+      - name: Sync GCP_VM_IP repository variable
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.REPO_VARIABLES_TOKEN }}
+          VM_IP: ${{ steps.target.outputs.static_ip }}
+          CURRENT_IP: ${{ vars.GCP_VM_IP }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${GH_TOKEN}" || -z "${VM_IP}" ]]; then
+            echo "::warning::Skipping GCP_VM_IP sync (missing token or IP)."
+            exit 0
+          fi
+          if [[ "$CURRENT_IP" == "$VM_IP" ]]; then
+            echo "GCP_VM_IP already up to date ($VM_IP)."
+            exit 0
+          fi
+          if [[ -n "$CURRENT_IP" ]]; then
+            gh variable set GCP_VM_IP_PREVIOUS --body "$CURRENT_IP" --repo "$GITHUB_REPOSITORY"
+          fi
+          gh variable set GCP_VM_IP --body "$VM_IP" --repo "$GITHUB_REPOSITORY"
+          echo "GCP_VM_IP updated: '${CURRENT_IP}' -> '${VM_IP}'"
+
+      - name: Build deployment bundle
+        shell: bash
+        env:
+          PUBLIC_DOMAIN: ${{ steps.target.outputs.public_domain }}
+          MARKETING_ACCESS_TOKEN: ${{ secrets.MARKETING_ACCESS_TOKEN }}
+          MARKETING_ACCESS_EMAIL: ${{ secrets.MARKETING_ACCESS_EMAIL || secrets.SBM_TEST_EMAIL }}
+        run: |
+          set -euo pipefail
+          [[ -n "$RESTAURANT_DB_USER" && -n "$RESTAURANT_DB_PASSWORD" ]] || {
+            echo "Configure RESTAURANT_DB_USER and RESTAURANT_DB_PASSWORD before deploying the restaurant room API." >&2
+            exit 1
+          }
+          staging="$RUNNER_TEMP/sbm-deploy"
+          mkdir -p "$staging/database"
+          cp "SBM - Small Business Manager/infrastructure/gcp/deploy/docker-compose.yml" "$staging/"
+          cp "SBM - Small Business Manager/infrastructure/gcp/deploy/Caddyfile" "$staging/"
+          cp "SBM - Small Business Manager/databases/auth-db/init.sql" "$staging/database/auth-init.sql"
+          cp "SBM - Small Business Manager/databases/bakery-db/init.sql" "$staging/database/bakery-init.sql"
+
+          env_file="$staging/.env"
+          : > "$env_file"
+          chmod 0600 "$env_file"
+
+          write_env() {
+            local name="$1"
+            local value="$2"
+            if [[ "$value" == *$'\n'* || "$value" == *$'\r'* ]]; then
+              echo "Environment value $name contains a newline." >&2
+              exit 1
+            fi
+            printf '%s=%s\n' "$name" "$value" >> "$env_file"
+          }
+
+          write_env IMAGE_REGISTRY "$AR_HOST"
+          write_env IMAGE_NAMESPACE "${PROJECT_ID}/${AR_REPO}"
+          write_env IMAGE_TAG "$GITHUB_SHA"
+          write_env GOOGLE_CLOUD_PROJECT "$PROJECT_ID"
+          write_env GOOGLE_CLOUD_LOCATION "$REGION"
+          write_env VERTEX_MODEL_ID "gemini-2.5-flash"
+          write_env PUBLIC_DOMAIN "$PUBLIC_DOMAIN"
+          write_env PUBLIC_ORIGIN "https://${PUBLIC_DOMAIN}"
+          write_env AUTH_DB_USER "$AUTH_DB_USER"
+          write_env AUTH_DB_PASSWORD "$AUTH_DB_PASSWORD"
+          write_env BAKERY_DB_USER "$BAKERY_DB_USER"
+          write_env BAKERY_DB_PASSWORD "$BAKERY_DB_PASSWORD"
+          write_env RESTAURANT_DB_USER "$RESTAURANT_DB_USER"
+          write_env RESTAURANT_DB_PASSWORD "$RESTAURANT_DB_PASSWORD"
+          write_env JWT_SECRET "$JWT_SECRET"
+          write_env SBM_ADMIN_EMAIL "$SBM_ADMIN_EMAIL"
+          write_env SBM_ADMIN_FULL_NAME "$SBM_ADMIN_FULL_NAME"
+          write_env SBM_ADMIN_USER_ID "00000000-0000-0000-0000-000000000002"
+          write_env SBM_ADMIN_PASSWORD "$SBM_ADMIN_PASSWORD"
+          write_env SBM_TEST_EMAIL "$SBM_TEST_EMAIL"
+          write_env SBM_TEST_FULL_NAME "$SBM_TEST_FULL_NAME"
+          write_env SBM_TEST_USER_ID "00000000-0000-0000-0000-000000000003"
+          write_env SBM_TEST_BUSINESS_ID "00000000-0000-0000-0000-000000000001"
+          write_env SBM_TEST_PASSWORD "$SBM_TEST_PASSWORD"
+          write_env MARKETING_ACCESS_TOKEN "$MARKETING_ACCESS_TOKEN"
+          write_env MARKETING_ACCESS_EMAIL "$MARKETING_ACCESS_EMAIL"
+          write_env BOOTSTRAP_SYNC_PASSWORDS "false"
+          write_env PUBLIC_DOMAIN_OVERRIDE "${PUBLIC_DOMAIN_OVERRIDE:-}"
+
+          tar -C "$staging" -czf "$RUNNER_TEMP/sbm-deploy.tar.gz" .
+          cp "SBM - Small Business Manager/infrastructure/gcp/scripts/remote-deploy.sh" "$RUNNER_TEMP/sbm-remote-deploy.sh"
+
+      - name: Upload bundle and apply release
+        shell: bash
+        run: |
+          set -euo pipefail
+          gcloud config set project "$PROJECT_ID"
+          target="${INSTANCE_USER}@${INSTANCE_NAME}"
+          ssh_base=(
+            gcloud compute ssh "$target"
+            --project="$PROJECT_ID"
+            --zone="$ZONE"
+            --tunnel-through-iap
+            --quiet
+            --ssh-flag="-o StrictHostKeyChecking=accept-new"
+            --ssh-flag="-o UserKnownHostsFile=/dev/null"
+          )
+          echo "Waiting for SSH on ${INSTANCE_NAME}..."
+          for attempt in $(seq 1 18); do
+            if "${ssh_base[@]}" --command="echo ok" >/dev/null 2>&1; then
+              echo "SSH connected successfully on attempt $attempt"
+              break
+            fi
+            if [[ "$attempt" -eq 18 ]]; then
+              echo "SSH to ${INSTANCE_NAME} did not become ready." >&2
+              exit 1
+            fi
+            sleep 10
+          done
+
+          gcloud compute scp \
+            --project="$PROJECT_ID" \
+            --zone="$ZONE" \
+            --tunnel-through-iap \
+            --quiet \
+            --scp-flag="-o StrictHostKeyChecking=accept-new" \
+            --scp-flag="-o UserKnownHostsFile=/dev/null" \
+            "$RUNNER_TEMP/sbm-deploy.tar.gz" \
+            "$RUNNER_TEMP/sbm-remote-deploy.sh" \
+            "${target}:/tmp/"
+
+          "${ssh_base[@]}" \
+            --command="AR_HOST=${AR_HOST} bash /tmp/sbm-remote-deploy.sh && rm -f /tmp/sbm-remote-deploy.sh"
+
+      - name: Verify health endpoints
+        shell: bash
+        env:
+          PUBLIC_DOMAIN: ${{ steps.target.outputs.public_domain }}
+        run: |
+          set -euo pipefail
+          echo "Verifying application endpoints at https://${PUBLIC_DOMAIN}..."
+          for path in /health/auth /health/bpr /health/restaurant; do
+            echo "Checking endpoint: ${path}"
+            response_file="$(mktemp)"
+            status="000"
+            for attempt in $(seq 1 24); do
+              status="$(curl --silent --show-error --insecure --connect-timeout 10 --max-time 20 \
+                --output "$response_file" --write-out '%{http_code}' \
+                "https://${PUBLIC_DOMAIN}${path}" 2>/dev/null || true)"
+              if [[ "$status" =~ ^2[0-9][0-9]$ ]]; then
+                cat "$response_file"
+                break
+              fi
+              echo "${path} returned HTTP ${status} (attempt ${attempt}/24). Retrying in 10s..." >&2
+              if [[ "$attempt" -eq 24 ]]; then
+                echo "Health check failed for ${path}; last response:" >&2
+                cat "$response_file" >&2 || true
+                rm -f "$response_file"
+                exit 1
+              fi
+              sleep 10
+            done
+            rm -f "$response_file"
+            echo ""
+          done
+          echo "All health endpoints are responding successfully!"
+
+  deploy-grocery:
+    name: Deploy isolated grocery API VM
+    needs: [preflight, publish, deploy]
+    if: ${{ github.event_name != 'pull_request' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && needs.preflight.outputs.enabled == 'true' }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      GROCERY_DB_USER: ${{ secrets.GROCERY_DB_USER }}
+      GROCERY_DB_PASSWORD: ${{ secrets.GROCERY_DB_PASSWORD }}
+      JWT_SECRET: ${{ secrets.JWT_SECRET }}
+      PUBLIC_DOMAIN: ${{ vars.GCP_PUBLIC_DOMAIN || vars.GCP_VM_IP }}
+      GOOGLE_CLOUD_PROJECT: ${{ vars.GCP_PROJECT_ID }}
+      GOOGLE_CLOUD_LOCATION: europe-west1
+      VERTEX_MODEL_ID: gemini-2.5-flash
+    steps:
+      - name: Check isolated server secrets
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ -n "$GROCERY_DB_USER" && -n "$GROCERY_DB_PASSWORD" && -n "$JWT_SECRET" ]] || {
+            echo "Configure GROCERY_DB_USER and GROCERY_DB_PASSWORD repository secrets before deploying the dedicated grocery VM." >&2
+            exit 1
+          }
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Authenticate to GCP with WIF
+        if: ${{ needs.preflight.outputs.method == 'wif' }}
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ secrets.GCP_SERVICE_ACCOUNT }}
+
+      - name: Authenticate to GCP with JSON credentials
+        if: ${{ needs.preflight.outputs.method == 'json' }}
+        uses: google-github-actions/auth@v2
+        with:
+          credentials_json: ${{ secrets.GCP_CREDENTIALS_JSON }}
+
+      - name: Setup gcloud CLI
+        uses: google-github-actions/setup-gcloud@v2
+        with:
+          project_id: ${{ env.PROJECT_ID }}
+
+      - name: Wait for dedicated grocery VM
+        shell: bash
+        run: |
+          set -euo pipefail
+          gcloud config set project "$PROJECT_ID"
+          for attempt in $(seq 1 120); do
+            status="$(gcloud compute instances describe sbm-grocery-server --zone="$ZONE" --format='value(status)' 2>/dev/null || true)"
+            if [[ "$status" == "RUNNING" ]]; then exit 0; fi
+            sleep 10
+          done
+          echo "The dedicated grocery VM is not running. Run the GCP infrastructure workflow first." >&2
+          exit 1
+
+      - name: Resolve public application address
+        id: grocery-target
+        shell: bash
+        run: |
+          set -euo pipefail
+          domain="${PUBLIC_DOMAIN:-}"
+          if [[ -z "$domain" ]]; then
+            domain="$(gcloud compute addresses describe app-static-ip --region="$REGION" --format='value(address)' 2>/dev/null || true)"
+          fi
+          if [[ -z "$domain" ]]; then
+            echo "Could not resolve the public application address for the grocery health check." >&2
+            exit 1
+          fi
+          echo "public_domain=$domain" >> "$GITHUB_OUTPUT"
+
+      - name: Build grocery deployment bundle
+        shell: bash
+        env:
+          IMAGE_TAG: ${{ github.sha }}
+          PUBLIC_DOMAIN: ${{ steps.grocery-target.outputs.public_domain }}
+        run: |
+          set -euo pipefail
+          staging="$RUNNER_TEMP/sbm-grocery-deploy"
+          mkdir -p "$staging"
+          cp "SBM - Small Business Manager/infrastructure/gcp/grocery/deploy/docker-compose.yml" "$staging/"
+          cp "SBM - Small Business Manager/infrastructure/gcp/grocery/scripts/remote-deploy.sh" "$RUNNER_TEMP/sbm-grocery-remote-deploy.sh"
+          env_file="$staging/.env"
+          : > "$env_file"
+          chmod 0600 "$env_file"
+          printf 'IMAGE_REGISTRY=%s\n' "$AR_HOST" >> "$env_file"
+          printf 'IMAGE_NAMESPACE=%s/%s\n' "$PROJECT_ID" "$AR_REPO" >> "$env_file"
+          printf 'IMAGE_TAG=%s\n' "$IMAGE_TAG" >> "$env_file"
+          printf 'GOOGLE_CLOUD_PROJECT=%s\n' "$GOOGLE_CLOUD_PROJECT" >> "$env_file"
+          printf 'GOOGLE_CLOUD_LOCATION=%s\n' "$GOOGLE_CLOUD_LOCATION" >> "$env_file"
+          printf 'VERTEX_MODEL_ID=%s\n' "$VERTEX_MODEL_ID" >> "$env_file"
+          printf 'GROCERY_DB_USER=%s\n' "$GROCERY_DB_USER" >> "$env_file"
+          printf 'GROCERY_DB_PASSWORD=%s\n' "$GROCERY_DB_PASSWORD" >> "$env_file"
+          printf 'JWT_SECRET=%s\n' "$JWT_SECRET" >> "$env_file"
+          printf 'PUBLIC_ORIGIN=https://%s\n' "$PUBLIC_DOMAIN" >> "$env_file"
+          tar -C "$staging" -czf "$RUNNER_TEMP/sbm-grocery-deploy.tar.gz" .
+
+      - name: Deploy API and database to dedicated VM
+        shell: bash
+        run: |
+          set -euo pipefail
+          target="ubuntu@sbm-grocery-server"
+          ssh_flags=(--project="$PROJECT_ID" --zone="$ZONE" --tunnel-through-iap --quiet)
+          for attempt in $(seq 1 36); do
+            if gcloud compute ssh "$target" "${ssh_flags[@]}" --command="echo ok" >/dev/null 2>&1; then break; fi
+            if [[ "$attempt" -eq 36 ]]; then echo "IAP SSH to grocery VM failed." >&2; exit 1; fi
+            sleep 10
+          done
+          gcloud compute scp "${ssh_flags[@]}" "$RUNNER_TEMP/sbm-grocery-deploy.tar.gz" "$RUNNER_TEMP/sbm-grocery-remote-deploy.sh" "$target:/tmp/"
+          gcloud compute ssh "$target" "${ssh_flags[@]}" --command="sudo mkdir -p /opt/sbm/grocery/deploy && sudo tar -xzf /tmp/sbm-grocery-deploy.tar.gz -C /opt/sbm/grocery/deploy && sudo mv /tmp/sbm-grocery-remote-deploy.sh /opt/sbm/grocery/remote-deploy.sh && sudo chmod 0700 /opt/sbm/grocery/remote-deploy.sh && sudo AR_HOST=${AR_HOST} bash /opt/sbm/grocery/remote-deploy.sh && sudo rm -f /tmp/sbm-grocery-deploy.tar.gz"
+
+      - name: Verify grocery API through the public application proxy
+        shell: bash
+        env:
+          PUBLIC_DOMAIN: ${{ steps.grocery-target.outputs.public_domain }}
+        run: curl --fail --silent --show-error --insecure --retry 18 --retry-all-errors --retry-delay 10 "https://${PUBLIC_DOMAIN}/health/grocery"

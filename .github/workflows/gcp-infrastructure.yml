@@ -1,0 +1,218 @@
+name: GCP Infrastructure
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sbm-gcp-state
+  cancel-in-progress: false
+
+env:
+  TF_IN_AUTOMATION: "true"
+  TF_INPUT: "false"
+  PROJECT_ID: ${{ vars.GCP_PROJECT_ID }}
+  REGION: ${{ vars.GCP_REGION || 'europe-west1' }}
+  ZONE: ${{ vars.GCP_ZONE || 'europe-west1-b' }}
+  TF_DIR: "SBM - Small Business Manager/infrastructure/gcp/terraform"
+  TF_BUCKET: ${{ vars.TERRAFORM_STATE_BUCKET }}
+
+jobs:
+  # Secrets cannot be referenced directly in `if:`. This job reads them through
+  # environment variables and exposes only boolean outputs.
+  preflight:
+    name: Check GCP credentials
+    runs-on: ubuntu-24.04
+    outputs:
+      enabled: ${{ steps.check.outputs.enabled }}
+      method: ${{ steps.check.outputs.method }}
+    env:
+      WIF_PROVIDER: ${{ secrets.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+      WIF_SERVICE_ACCOUNT: ${{ secrets.GCP_SERVICE_ACCOUNT }}
+      CREDENTIALS_JSON: ${{ secrets.GCP_CREDENTIALS_JSON }}
+    steps:
+      - name: Detect auth method
+        id: check
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -n "${WIF_PROVIDER}" && -n "${WIF_SERVICE_ACCOUNT}" ]]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+            echo "method=wif" >> "$GITHUB_OUTPUT"
+          elif [[ -n "${CREDENTIALS_JSON}" ]]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+            echo "method=json" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "method=none" >> "$GITHUB_OUTPUT"
+            echo "::notice::No GCP credentials configured; plan/apply will be skipped."
+          fi
+
+  validate:
+    name: Validate Terraform and Compose
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.10.5
+          terraform_wrapper: false
+
+      - name: Format and validate Terraform
+        shell: bash
+        run: |
+          set -euo pipefail
+          terraform -chdir="$TF_DIR" fmt -check -recursive
+          terraform -chdir="$TF_DIR" init -backend=false -input=false
+          terraform -chdir="$TF_DIR" validate
+
+      - name: Validate GCP Compose bundle
+        shell: bash
+        run: >-
+          docker compose
+          --env-file "SBM - Small Business Manager/infrastructure/gcp/deploy/.env.example"
+          -f "SBM - Small Business Manager/infrastructure/gcp/deploy/docker-compose.yml"
+          config --quiet
+
+  plan:
+    name: Terraform plan
+    needs: [validate, preflight]
+    if: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && needs.preflight.outputs.enabled == 'true' }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      TF_VAR_project_id: ${{ vars.GCP_PROJECT_ID }}
+      TF_VAR_region: ${{ vars.GCP_REGION || 'europe-west1' }}
+      TF_VAR_zone: ${{ vars.GCP_ZONE || 'europe-west1-b' }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Authenticate to GCP with WIF
+        if: ${{ needs.preflight.outputs.method == 'wif' }}
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ secrets.GCP_SERVICE_ACCOUNT }}
+
+      - name: Authenticate to GCP with JSON credentials
+        if: ${{ needs.preflight.outputs.method == 'json' }}
+        uses: google-github-actions/auth@v2
+        with:
+          credentials_json: ${{ secrets.GCP_CREDENTIALS_JSON }}
+
+      - name: Setup gcloud CLI
+        uses: google-github-actions/setup-gcloud@v2
+        with:
+          project_id: ${{ env.PROJECT_ID }}
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.10.5
+          terraform_wrapper: false
+
+      - name: Initialize remote state
+        shell: bash
+        run: |
+          set -euo pipefail
+          terraform -chdir="$TF_DIR" init -input=false \
+            -backend-config="bucket=${TF_BUCKET}" \
+            -backend-config="prefix=terraform/state"
+
+      - name: Review Terraform plan
+        shell: bash
+        run: terraform -chdir="$TF_DIR" plan -input=false -no-color
+
+  apply:
+    name: Terraform apply
+    needs: [validate, preflight]
+    if: ${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main' && needs.preflight.outputs.enabled == 'true' }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      TF_VAR_project_id: ${{ vars.GCP_PROJECT_ID }}
+      TF_VAR_region: ${{ vars.GCP_REGION || 'europe-west1' }}
+      TF_VAR_zone: ${{ vars.GCP_ZONE || 'europe-west1-b' }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Authenticate to GCP with WIF
+        if: ${{ needs.preflight.outputs.method == 'wif' }}
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ secrets.GCP_SERVICE_ACCOUNT }}
+
+      - name: Authenticate to GCP with JSON credentials
+        if: ${{ needs.preflight.outputs.method == 'json' }}
+        uses: google-github-actions/auth@v2
+        with:
+          credentials_json: ${{ secrets.GCP_CREDENTIALS_JSON }}
+
+      - name: Setup gcloud CLI
+        uses: google-github-actions/setup-gcloud@v2
+        with:
+          project_id: ${{ env.PROJECT_ID }}
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.10.5
+          terraform_wrapper: false
+
+      - name: Initialize remote state
+        shell: bash
+        run: |
+          set -euo pipefail
+          terraform -chdir="$TF_DIR" init -input=false \
+            -backend-config="bucket=${TF_BUCKET}" \
+            -backend-config="prefix=terraform/state"
+
+      - name: Apply approved default-branch infrastructure
+        shell: bash
+        run: terraform -chdir="$TF_DIR" apply -input=false -auto-approve
+
+      - name: Publish connection outputs
+        id: outputs
+        shell: bash
+        run: |
+          set -euo pipefail
+          ip="$(terraform -chdir="$TF_DIR" output -raw instance_public_ip)"
+          echo "ip=$ip" >> "$GITHUB_OUTPUT"
+          echo "Public IP: \`$ip\`" >> "$GITHUB_STEP_SUMMARY"
+
+      # O GITHUB_TOKEN padrão NÃO pode escrever repository variables.
+      # É preciso um token com permissão "Variables: Read and write"
+      # (fine-grained PAT ou GitHub App), guardado no secret REPO_VARIABLES_TOKEN.
+      - name: Update GCP_VM_IP repository variable
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.REPO_VARIABLES_TOKEN }}
+          VM_IP: ${{ steps.outputs.outputs.ip }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${GH_TOKEN}" ]]; then
+            echo "::warning::Secret REPO_VARIABLES_TOKEN not set; skipping GCP_VM_IP update."
+            exit 0
+          fi
+          current="$(gh variable get GCP_VM_IP --repo "$GITHUB_REPOSITORY" 2>/dev/null || true)"
+          if [[ "$current" == "$VM_IP" ]]; then
+            echo "GCP_VM_IP already up to date ($VM_IP)."
+          else
+            if [[ -n "$current" ]]; then
+              gh variable set GCP_VM_IP_PREVIOUS --body "$current" --repo "$GITHUB_REPOSITORY"
+            fi
+            gh variable set GCP_VM_IP --body "$VM_IP" --repo "$GITHUB_REPOSITORY"
+            echo "GCP_VM_IP updated: '${current}' -> '${VM_IP}'"
+          fi

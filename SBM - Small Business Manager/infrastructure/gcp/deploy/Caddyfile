@@ -1,0 +1,100 @@
+# Caddyfile – SBM Production
+# PUBLIC_DOMAIN is injected via docker-compose environment variable.
+# Caddy auto-provisions a self-signed TLS cert for IP addresses.
+# For a real domain, replace {$PUBLIC_DOMAIN} with e.g. sbm.exemplo.pt
+
+{$PUBLIC_DOMAIN} {
+	encode zstd gzip
+
+	# API routes proxied to backend containers
+	handle /api/auth/* {
+		reverse_proxy auth-api:8080
+	}
+
+	handle /api/admin/users* {
+		reverse_proxy auth-api:8080
+	}
+
+	handle /api/admin/business-types* {
+		reverse_proxy auth-api:8080
+	}
+
+	handle /api/users* {
+		reverse_proxy auth-api:8080
+	}
+
+	handle /api/admin/grocery-bakeries* {
+		uri replace /api/admin/grocery-bakeries /api/admin/bpr
+		reverse_proxy {$GROCERY_API_UPSTREAM}
+	}
+
+	handle /api/groceries/* {
+		uri replace /api/groceries /api/bpr
+		reverse_proxy {$GROCERY_API_UPSTREAM}
+	}
+
+	handle /api/grocery-products/* {
+		uri replace /api/grocery-products /api/products
+		reverse_proxy {$GROCERY_API_UPSTREAM}
+	}
+
+	handle /api/restaurants/* {
+		reverse_proxy restaurant-api:8080
+	}
+
+	# Preserve requests from clients installed before the BPR route migration.
+	handle /api/admin/bakeries* {
+		uri replace /api/admin/bakeries /api/admin/bpr
+		reverse_proxy bpr-api:8080
+	}
+
+	handle /api/bakeries {
+		uri replace /api/bakeries /api/bpr
+		reverse_proxy bpr-api:8080
+	}
+
+	handle /api/bakeries/* {
+		uri replace /api/bakeries /api/bpr
+		reverse_proxy bpr-api:8080
+	}
+
+	handle /api/* {
+		reverse_proxy bpr-api:8080
+	}
+
+	# Health check endpoints (APIs expose /health)
+	handle /health/auth {
+		rewrite * /health
+		reverse_proxy auth-api:8080
+	}
+
+	handle /health/bpr {
+		rewrite * /health
+		reverse_proxy bpr-api:8080
+	}
+
+	handle /health/restaurant {
+		rewrite * /health
+		reverse_proxy restaurant-api:8080
+	}
+
+	handle /health/bakery {
+		rewrite * /health
+		reverse_proxy bpr-api:8080
+	}
+
+	handle /health/grocery {
+		rewrite * /health
+		reverse_proxy {$GROCERY_API_UPSTREAM}
+	}
+
+	# Everything else → frontend
+	handle {
+		reverse_proxy frontend:80
+	}
+}
+
+# HTTP → HTTPS redirect
+http://{$PUBLIC_DOMAIN} {
+	redir https://{$PUBLIC_DOMAIN}{uri} permanent
+}

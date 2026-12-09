@@ -1,0 +1,51 @@
+%PDF-1.4
+1 0 obj
+<< /Type /Catalog /Pages 2 0 R >>
+endobj
+2 0 obj
+<< /Type /Pages /Kids [3 0 R] /Count 1 >>
+endobj
+3 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>
+endobj
+4 0 obj
+<< /Length 945 >>
+stream
+BT /F1 10 Tf 1 0 0 1 40 700 Tm (SKU) Tj ET
+BT /F1 10 Tf 1 0 0 1 225 700 Tm (Units) Tj ET
+BT /F1 10 Tf 1 0 0 1 305 700 Tm (Line Total) Tj ET
+BT /F1 10 Tf 1 0 0 1 405 700 Tm (Sale Date) Tj ET
+BT /F1 10 Tf 1 0 0 1 495 700 Tm (Payment Method) Tj ET
+BT /F1 10 Tf 1 0 0 1 40 680 Tm (BOLO-01) Tj ET
+BT /F1 10 Tf 1 0 0 1 225 680 Tm (1.5) Tj ET
+BT /F1 10 Tf 1 0 0 1 305 680 Tm (\200 12,75) Tj ET
+BT /F1 10 Tf 1 0 0 1 405 680 Tm (04.10.2026) Tj ET
+BT /F1 10 Tf 1 0 0 1 495 680 Tm (MB Way) Tj ET
+BT /F1 10 Tf 1 0 0 1 40 660 Tm (PAO-02) Tj ET
+BT /F1 10 Tf 1 0 0 1 225 660 Tm (4) Tj ET
+BT /F1 10 Tf 1 0 0 1 305 660 Tm (\200 8,00) Tj ET
+BT /F1 10 Tf 1 0 0 1 405 660 Tm (04.10.2026) Tj ET
+BT /F1 10 Tf 1 0 0 1 495 660 Tm (Card) Tj ET
+BT /F1 10 Tf 1 0 0 1 40 640 Tm (Report total) Tj ET
+BT /F1 10 Tf 1 0 0 1 225 640 Tm () Tj ET
+BT /F1 10 Tf 1 0 0 1 305 640 Tm (\200 20,75) Tj ET
+BT /F1 10 Tf 1 0 0 1 405 640 Tm () Tj ET
+BT /F1 10 Tf 1 0 0 1 495 640 Tm () Tj ET
+endstream
+endobj
+5 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>
+endobj
+xref
+0 6
+0000000000 65535 f 
+0000000009 00000 n 
+0000000058 00000 n 
+0000000115 00000 n 
+0000000241 00000 n 
+0000001236 00000 n 
+trailer
+<< /Size 6 /Root 1 0 R >>
+startxref
+1333
+%%EOF

@@ -1,0 +1,289 @@
+# =============================================================================
+# docker-compose.yml
+# =============================================================================
+# Orchestrates the entire SBM platform:
+#   - 3 PostgreSQL databases (auth + bakery + grocery/fruit)
+#   - 3 ASP.NET Core APIs (auth + bakery + grocery/fruit)
+#   - 1 React/Vite frontend
+#
+# Usage:
+#   docker-compose up --build          # start everything
+#   docker-compose up -d               # start in background
+#   docker-compose down -v             # stop and remove volumes
+
+# ---------------------------------------------------------------------------
+# Shared network: all services communicate on this internal bridge network
+# ---------------------------------------------------------------------------
+networks:
+  sbm-network:
+    driver: bridge
+
+# ---------------------------------------------------------------------------
+# Volumes: persistent data storage for PostgreSQL databases
+# ---------------------------------------------------------------------------
+volumes:
+  auth-db-data:
+  bakery-db-data:
+  grocery-db-data:
+  auth-data-protection-keys:
+  bakery-data-protection-keys:
+  grocery-data-protection-keys:
+  restaurant-db-data:
+
+services:
+
+  # ==========================================================================
+  # AUTH DATABASE
+  # Database: sbm_auth
+  # Contains: users, roles, business access permissions, refresh tokens
+  # ==========================================================================
+  auth-db:
+    image: postgres:16-alpine
+    container_name: sbm-auth-db
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: sbm_auth
+      POSTGRES_USER: ${AUTH_DB_USER:?Set AUTH_DB_USER in .env}
+      POSTGRES_PASSWORD: ${AUTH_DB_PASSWORD:?Set AUTH_DB_PASSWORD in .env}
+    volumes:
+      - auth-db-data:/var/lib/postgresql/data
+      - ./databases/auth-db/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    ports:
+      - "127.0.0.1:5433:5432"
+    networks:
+      - sbm-network
+    healthcheck:
+      test: [ "CMD-SHELL", "pg_isready -U ${AUTH_DB_USER} -d sbm_auth" ]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # ==========================================================================
+  # BAKERY DATABASE
+  # Database: sbm_bakery
+  # Contains: all bakery-specific data (products, orders, appointments, etc.)
+  # ==========================================================================
+  bakery-db:
+    image: postgres:16-alpine
+    container_name: sbm-bakery-db
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: sbm_bakery
+      POSTGRES_USER: ${BAKERY_DB_USER:?Set BAKERY_DB_USER in .env}
+      POSTGRES_PASSWORD: ${BAKERY_DB_PASSWORD:?Set BAKERY_DB_PASSWORD in .env}
+    volumes:
+      - bakery-db-data:/var/lib/postgresql/data
+      - ./databases/bakery-db/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    ports:
+      - "127.0.0.1:5434:5432"
+    networks:
+      - sbm-network
+    healthcheck:
+      test: [ "CMD-SHELL", "pg_isready -U ${BAKERY_DB_USER} -d sbm_bakery" ]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # ==========================================================================
+  # AUTH API  (ASP.NET Core 10)
+  # Handles: user registration, login, JWT issuance, role management
+  # ==========================================================================
+  auth-api:
+    build:
+      context: ./services/auth-api
+      dockerfile: Dockerfile
+    container_name: sbm-auth-api
+    restart: unless-stopped
+    environment:
+      ASPNETCORE_ENVIRONMENT: ${ASPNETCORE_ENVIRONMENT:-Production}
+      ASPNETCORE_URLS: http://+:8080
+      ConnectionStrings__AuthDb: "Host=auth-db;Port=5432;Database=sbm_auth;Username=${AUTH_DB_USER};Password=${AUTH_DB_PASSWORD}"
+      Jwt__SecretKey: ${JWT_SECRET:?Set a strong JWT_SECRET in .env}
+      Jwt__Issuer: "sbm-auth-api"
+      Jwt__Audience: "sbm-frontend"
+      Jwt__AccessTokenMinutes: "15"
+      Jwt__RefreshTokenDays: "7"
+      DataProtection__KeysPath: "/var/aspnet/DataProtection-Keys"
+      Bootstrap__Admin__Email: ${SBM_ADMIN_EMAIL:?Set SBM_ADMIN_EMAIL in .env}
+      Bootstrap__Admin__FullName: ${SBM_ADMIN_FULL_NAME:?Set SBM_ADMIN_FULL_NAME in .env}
+      Bootstrap__Admin__UserId: ${SBM_ADMIN_USER_ID:-00000000-0000-0000-0000-000000000002}
+      Bootstrap__Admin__Password: ${SBM_ADMIN_PASSWORD:?Set SBM_ADMIN_PASSWORD in .env}
+      Bootstrap__Test__Email: ${SBM_TEST_EMAIL:?Set SBM_TEST_EMAIL in .env}
+      Bootstrap__Test__FullName: ${SBM_TEST_FULL_NAME:?Set SBM_TEST_FULL_NAME in .env}
+      Bootstrap__Test__UserId: ${SBM_TEST_USER_ID:-00000000-0000-0000-0000-000000000003}
+      Bootstrap__Test__BusinessEntityId: ${SBM_TEST_BUSINESS_ID:-00000000-0000-0000-0000-000000000001}
+      Bootstrap__Test__Password: ${SBM_TEST_PASSWORD:?Set SBM_TEST_PASSWORD in .env}
+      Bootstrap__SyncPasswords: ${BOOTSTRAP_SYNC_PASSWORDS:-false}
+      MarketingAccess__Token: ${MARKETING_ACCESS_TOKEN:-}
+      MarketingAccess__Email: ${MARKETING_ACCESS_EMAIL:-}
+      AllowedOrigins__0: ${PUBLIC_ORIGIN:?Set PUBLIC_ORIGIN in .env}
+    depends_on:
+      auth-db:
+        condition: service_healthy
+    volumes:
+      - auth-data-protection-keys:/var/aspnet/DataProtection-Keys
+    networks:
+      - sbm-network
+
+  # ==========================================================================
+  # BPR API  (ASP.NET Core 10)
+  # Shared operations for bakeries, pastry shops and restaurants
+  # ==========================================================================
+  bpr-api:
+    build:
+      context: ./services/bpr-api
+      dockerfile: Dockerfile
+    container_name: sbm-bpr-api
+    restart: unless-stopped
+    environment:
+      ASPNETCORE_ENVIRONMENT: ${ASPNETCORE_ENVIRONMENT:-Production}
+      ASPNETCORE_URLS: http://+:8080
+      ConnectionStrings__BakeryDb: "Host=bakery-db;Port=5432;Database=sbm_bakery;Username=${BAKERY_DB_USER};Password=${BAKERY_DB_PASSWORD}"
+      Jwt__SecretKey: ${JWT_SECRET:?Set a strong JWT_SECRET in .env}
+      Jwt__Issuer: "sbm-auth-api"
+      Jwt__Audience: "sbm-frontend"
+      Bootstrap__Test__UserId: ${SBM_TEST_USER_ID:-00000000-0000-0000-0000-000000000003}
+      Bootstrap__Test__BusinessEntityId: ${SBM_TEST_BUSINESS_ID:-00000000-0000-0000-0000-000000000001}
+      DataProtection__KeysPath: "/var/aspnet/DataProtection-Keys"
+      AllowedOrigins__0: ${PUBLIC_ORIGIN:?Set PUBLIC_ORIGIN in .env}
+    depends_on:
+      bakery-db:
+        condition: service_healthy
+    volumes:
+      - bakery-data-protection-keys:/var/aspnet/DataProtection-Keys
+    networks:
+      - sbm-network
+
+  # Separate business API and database for grocery stores and greengrocers.
+  grocery-db:
+    image: postgres:16-alpine
+    container_name: sbm-grocery-db
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: sbm_grocery
+      POSTGRES_USER: ${GROCERY_DB_USER:?Set GROCERY_DB_USER in .env}
+      POSTGRES_PASSWORD: ${GROCERY_DB_PASSWORD:?Set GROCERY_DB_PASSWORD in .env}
+    volumes:
+      - grocery-db-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$${POSTGRES_USER}\" -d sbm_grocery"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 20s
+    networks:
+      - sbm-network
+
+  grocery-api:
+    build:
+      context: ./services/bpr-api
+      dockerfile: Dockerfile
+    container_name: sbm-grocery-api
+    restart: unless-stopped
+    environment:
+      ASPNETCORE_ENVIRONMENT: ${ASPNETCORE_ENVIRONMENT:-Production}
+      ASPNETCORE_URLS: http://+:8080
+      ConnectionStrings__BakeryDb: "Host=grocery-db;Port=5432;Database=sbm_grocery;Username=${GROCERY_DB_USER};Password=${GROCERY_DB_PASSWORD}"
+      Jwt__SecretKey: ${JWT_SECRET:?Set a strong JWT_SECRET in .env}
+      Jwt__Issuer: "sbm-auth-api"
+      Jwt__Audience: "sbm-frontend"
+      Tenant__AllowedBusinessTypeSlugs__0: mercearia
+      Tenant__AllowedBusinessTypeSlugs__1: frutaria
+      AiSetup__ReaderUrl: http://cash-close-reader:8080
+      Bootstrap__Test__Enabled: "false"
+      DataProtection__KeysPath: "/var/aspnet/DataProtection-Keys"
+      DataProtection__ApplicationName: "SBM.GroceryApi"
+      AllowedOrigins__0: ${PUBLIC_ORIGIN:?Set PUBLIC_ORIGIN in .env}
+    depends_on:
+      grocery-db:
+        condition: service_healthy
+      cash-close-reader:
+        condition: service_started
+    volumes:
+      - grocery-data-protection-keys:/var/aspnet/DataProtection-Keys
+    networks:
+      - sbm-network
+
+  restaurant-db:
+    image: postgres:16-alpine
+    container_name: sbm-restaurant-db
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: sbm_restaurant
+      POSTGRES_USER: ${RESTAURANT_DB_USER:?Set RESTAURANT_DB_USER in .env}
+      POSTGRES_PASSWORD: ${RESTAURANT_DB_PASSWORD:?Set RESTAURANT_DB_PASSWORD in .env}
+    volumes: [restaurant-db-data:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$${POSTGRES_USER}\" -d sbm_restaurant"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+    networks: [sbm-network]
+
+  restaurant-api:
+    build:
+      context: ./services/restaurant-api
+      dockerfile: Dockerfile
+    container_name: sbm-restaurant-api
+    restart: unless-stopped
+    environment:
+      ASPNETCORE_ENVIRONMENT: ${ASPNETCORE_ENVIRONMENT:-Production}
+      ASPNETCORE_URLS: http://+:8080
+      ConnectionStrings__RestaurantDb: "Host=restaurant-db;Port=5432;Database=sbm_restaurant;Username=${RESTAURANT_DB_USER};Password=${RESTAURANT_DB_PASSWORD}"
+      Jwt__SecretKey: ${JWT_SECRET:?Set a strong JWT_SECRET in .env}
+      Jwt__Issuer: "sbm-auth-api"
+      Jwt__Audience: "sbm-frontend"
+    depends_on:
+      restaurant-db:
+        condition: service_healthy
+      cash-close-reader:
+        condition: service_started
+    networks: [sbm-network]
+
+  # ==========================================================================
+  # FRONTEND  (React + Vite)
+  # Production static build, served by Nginx
+  # ==========================================================================
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+      args:
+        VITE_AUTH_API_URL: ""
+        VITE_BPR_API_URL: ""
+    container_name: sbm-frontend
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:3000:80"
+    depends_on:
+      - auth-api
+      - bpr-api
+      - grocery-api
+      - restaurant-api
+      - cash-close-reader
+    networks:
+      - sbm-network
+
+  # ========================================================================
+  # CASH CLOSE READER (isolated Python API)
+  # Reads and extracts totals from cash-register closing reports only.
+  # ========================================================================
+  cash-close-reader:
+    build:
+      context: ./services/cash-close-reader
+      dockerfile: Dockerfile
+    container_name: sbm-cash-close-reader
+    restart: unless-stopped
+    environment:
+      GOOGLE_CLOUD_PROJECT: ${GOOGLE_CLOUD_PROJECT:-}
+      GOOGLE_CLOUD_LOCATION: ${GOOGLE_CLOUD_LOCATION:-europe-west1}
+      VERTEX_MODEL_ID: ${VERTEX_MODEL_ID:-gemini-2.5-flash}
+    ports:
+      - "127.0.0.1:8081:8080"
+    networks:
+      - sbm-network
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"

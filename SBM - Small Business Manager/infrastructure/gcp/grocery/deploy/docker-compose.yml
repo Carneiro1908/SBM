@@ -1,0 +1,71 @@
+name: sbm-grocery
+
+services:
+  grocery-db:
+    image: postgres:16-alpine
+    container_name: sbm-grocery-db
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: sbm_grocery
+      POSTGRES_USER: ${GROCERY_DB_USER:?Set GROCERY_DB_USER}
+      POSTGRES_PASSWORD: ${GROCERY_DB_PASSWORD:?Set GROCERY_DB_PASSWORD}
+    volumes:
+      - /opt/sbm/grocery/data/postgres:/var/lib/postgresql/data
+    networks:
+      - grocery-private
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$${POSTGRES_USER}\" -d sbm_grocery"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 20s
+
+  grocery-api:
+    image: ${IMAGE_REGISTRY:?Set IMAGE_REGISTRY}/${IMAGE_NAMESPACE:?Set IMAGE_NAMESPACE}/sbm-grocery-api:${IMAGE_TAG:?Set IMAGE_TAG}
+    container_name: sbm-grocery-api
+    restart: unless-stopped
+    environment:
+      ASPNETCORE_ENVIRONMENT: Production
+      ASPNETCORE_URLS: http://+:8080
+      ConnectionStrings__BakeryDb: Host=grocery-db;Port=5432;Database=sbm_grocery;Username=${GROCERY_DB_USER};Password=${GROCERY_DB_PASSWORD}
+      Jwt__SecretKey: ${JWT_SECRET:?Set JWT_SECRET}
+      Jwt__Issuer: sbm-auth-api
+      Jwt__Audience: sbm-frontend
+      Tenant__AllowedBusinessTypeSlugs__0: mercearia
+      Tenant__AllowedBusinessTypeSlugs__1: frutaria
+      Bootstrap__Test__Enabled: "false"
+      DataProtection__KeysPath: /var/aspnet/DataProtection-Keys
+      DataProtection__ApplicationName: SBM.GroceryApi
+      AiSetup__ReaderUrl: http://cash-close-reader:8080
+      AllowedOrigins__0: ${PUBLIC_ORIGIN:?Set PUBLIC_ORIGIN}
+    ports:
+      - "10.50.0.250:8080:8080"
+    volumes:
+      - /opt/sbm/grocery/data/protection-keys:/var/aspnet/DataProtection-Keys
+    depends_on:
+      grocery-db:
+        condition: service_healthy
+    networks:
+      - grocery-private
+
+  cash-close-reader:
+    image: ${IMAGE_REGISTRY:?Set IMAGE_REGISTRY}/${IMAGE_NAMESPACE:?Set IMAGE_NAMESPACE}/sbm-cash-close-reader:${IMAGE_TAG:?Set IMAGE_TAG}
+    container_name: sbm-grocery-cash-close-reader
+    restart: unless-stopped
+    environment:
+      GOOGLE_CLOUD_PROJECT: ${GOOGLE_CLOUD_PROJECT:?Set GOOGLE_CLOUD_PROJECT}
+      GOOGLE_CLOUD_LOCATION: ${GOOGLE_CLOUD_LOCATION:-europe-west1}
+      VERTEX_MODEL_ID: ${VERTEX_MODEL_ID:-gemini-2.5-flash}
+    networks:
+      - grocery-private
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/health', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+
+networks:
+  grocery-private:
+    driver: bridge
+

@@ -1,0 +1,271 @@
+name: sbm
+
+services:
+  auth-db:
+    image: postgres:16-alpine
+    container_name: sbm-auth-db
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: sbm_auth
+      POSTGRES_USER: ${AUTH_DB_USER:?Set AUTH_DB_USER}
+      POSTGRES_PASSWORD: ${AUTH_DB_PASSWORD:?Set AUTH_DB_PASSWORD}
+    volumes:
+      - auth-db-data:/var/lib/postgresql/data
+      - ./database/auth-init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    networks:
+      - app
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$${POSTGRES_USER}\" -d sbm_auth"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 20s
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 1G
+
+  bakery-db:
+    image: postgres:16-alpine
+    container_name: sbm-bakery-db
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: sbm_bakery
+      POSTGRES_USER: ${BAKERY_DB_USER:?Set BAKERY_DB_USER}
+      POSTGRES_PASSWORD: ${BAKERY_DB_PASSWORD:?Set BAKERY_DB_PASSWORD}
+    volumes:
+      - bakery-db-data:/var/lib/postgresql/data
+      - ./database/bakery-init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    networks:
+      - app
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$${POSTGRES_USER}\" -d sbm_bakery"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 20s
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 1G
+
+  restaurant-db:
+    image: postgres:16-alpine
+    container_name: sbm-restaurant-db
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: sbm_restaurant
+      POSTGRES_USER: ${RESTAURANT_DB_USER:?Set RESTAURANT_DB_USER}
+      POSTGRES_PASSWORD: ${RESTAURANT_DB_PASSWORD:?Set RESTAURANT_DB_PASSWORD}
+    volumes:
+      - restaurant-db-data:/var/lib/postgresql/data
+    networks: [app]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$${POSTGRES_USER}\" -d sbm_restaurant"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 20s
+    deploy:
+      resources:
+        limits:
+          cpus: "0.5"
+          memory: 768M
+
+  auth-api:
+    image: ${IMAGE_REGISTRY:-europe-west1-docker.pkg.dev}/${IMAGE_NAMESPACE:?Set IMAGE_NAMESPACE}/sbm-auth-api:${IMAGE_TAG:?Set IMAGE_TAG}
+    container_name: sbm-auth-api
+    restart: unless-stopped
+    environment:
+      ASPNETCORE_ENVIRONMENT: Production
+      ASPNETCORE_URLS: http://+:8080
+      ConnectionStrings__AuthDb: Host=auth-db;Port=5432;Database=sbm_auth;Username=${AUTH_DB_USER};Password=${AUTH_DB_PASSWORD}
+      Jwt__SecretKey: ${JWT_SECRET:?Set JWT_SECRET}
+      Jwt__Issuer: sbm-auth-api
+      Jwt__Audience: sbm-frontend
+      Jwt__AccessTokenMinutes: "15"
+      Jwt__RefreshTokenDays: "7"
+      DataProtection__KeysPath: /var/aspnet/DataProtection-Keys
+      Bootstrap__Admin__Email: ${SBM_ADMIN_EMAIL:?Set SBM_ADMIN_EMAIL}
+      Bootstrap__Admin__FullName: ${SBM_ADMIN_FULL_NAME:?Set SBM_ADMIN_FULL_NAME}
+      Bootstrap__Admin__UserId: ${SBM_ADMIN_USER_ID:?Set SBM_ADMIN_USER_ID}
+      Bootstrap__Admin__Password: ${SBM_ADMIN_PASSWORD:?Set SBM_ADMIN_PASSWORD}
+      Bootstrap__Test__Email: ${SBM_TEST_EMAIL:?Set SBM_TEST_EMAIL}
+      Bootstrap__Test__FullName: ${SBM_TEST_FULL_NAME:?Set SBM_TEST_FULL_NAME}
+      Bootstrap__Test__UserId: ${SBM_TEST_USER_ID:?Set SBM_TEST_USER_ID}
+      Bootstrap__Test__BusinessEntityId: ${SBM_TEST_BUSINESS_ID:?Set SBM_TEST_BUSINESS_ID}
+      Tenant__AllowedBusinessTypeSlugs__0: bakery
+      Tenant__AllowedBusinessTypeSlugs__1: pastry
+      Tenant__AllowedBusinessTypeSlugs__2: pequeno-restaurante
+      Bootstrap__Test__Password: ${SBM_TEST_PASSWORD:?Set SBM_TEST_PASSWORD}
+      Bootstrap__SyncPasswords: ${BOOTSTRAP_SYNC_PASSWORDS:-false}
+      MarketingAccess__Token: ${MARKETING_ACCESS_TOKEN:-}
+      MarketingAccess__Email: ${MARKETING_ACCESS_EMAIL:-}
+      AllowedOrigins__0: http://${PUBLIC_DOMAIN:-104.155.34.193}
+      AllowedOrigins__1: https://${PUBLIC_DOMAIN:-104.155.34.193}
+      AllowedOrigins__2: ${PUBLIC_ORIGIN:-https://104.155.34.193}
+    volumes:
+      - auth-data-protection-keys:/var/aspnet/DataProtection-Keys
+    depends_on:
+      auth-db:
+        condition: service_healthy
+    networks:
+      - app
+      - edge
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 2G
+
+  bpr-api:
+    image: ${IMAGE_REGISTRY:-europe-west1-docker.pkg.dev}/${IMAGE_NAMESPACE:?Set IMAGE_NAMESPACE}/sbm-bpr-api:${IMAGE_TAG:?Set IMAGE_TAG}
+    container_name: sbm-bpr-api
+    restart: unless-stopped
+    environment:
+      ASPNETCORE_ENVIRONMENT: Production
+      ASPNETCORE_URLS: http://+:8080
+      ConnectionStrings__BakeryDb: Host=bakery-db;Port=5432;Database=sbm_bakery;Username=${BAKERY_DB_USER};Password=${BAKERY_DB_PASSWORD}
+      Jwt__SecretKey: ${JWT_SECRET:?Set JWT_SECRET}
+      Jwt__Issuer: sbm-auth-api
+      Jwt__Audience: sbm-frontend
+      Bootstrap__Test__UserId: ${SBM_TEST_USER_ID:?Set SBM_TEST_USER_ID}
+      Bootstrap__Test__BusinessEntityId: ${SBM_TEST_BUSINESS_ID:?Set SBM_TEST_BUSINESS_ID}
+      DataProtection__KeysPath: /var/aspnet/DataProtection-Keys
+      AllowedOrigins__0: http://${PUBLIC_DOMAIN:-104.155.34.193}
+      AllowedOrigins__1: https://${PUBLIC_DOMAIN:-104.155.34.193}
+      AllowedOrigins__2: ${PUBLIC_ORIGIN:-https://104.155.34.193}
+    volumes:
+      - bakery-data-protection-keys:/var/aspnet/DataProtection-Keys
+    depends_on:
+      bakery-db:
+        condition: service_healthy
+    networks:
+      - app
+      - edge
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 2G
+
+  restaurant-api:
+    image: ${IMAGE_REGISTRY:-europe-west1-docker.pkg.dev}/${IMAGE_NAMESPACE:?Set IMAGE_NAMESPACE}/sbm-restaurant-api:${IMAGE_TAG:?Set IMAGE_TAG}
+    container_name: sbm-restaurant-api
+    restart: unless-stopped
+    environment:
+      ASPNETCORE_ENVIRONMENT: Production
+      ASPNETCORE_URLS: http://+:8080
+      ConnectionStrings__RestaurantDb: Host=restaurant-db;Port=5432;Database=sbm_restaurant;Username=${RESTAURANT_DB_USER};Password=${RESTAURANT_DB_PASSWORD}
+      Jwt__SecretKey: ${JWT_SECRET:?Set JWT_SECRET}
+      Jwt__Issuer: sbm-auth-api
+      Jwt__Audience: sbm-frontend
+      AiSetup__ReaderUrl: http://cash-close-reader:8080
+    depends_on:
+      restaurant-db:
+        condition: service_healthy
+      cash-close-reader:
+        condition: service_started
+    networks: [app, edge]
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "--silent", "http://127.0.0.1:8080/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 90s
+    deploy:
+      resources:
+        limits:
+          cpus: "0.5"
+          memory: 768M
+
+  frontend:
+    image: ${IMAGE_REGISTRY:-europe-west1-docker.pkg.dev}/${IMAGE_NAMESPACE:?Set IMAGE_NAMESPACE}/sbm-frontend:${IMAGE_TAG:?Set IMAGE_TAG}
+    container_name: sbm-frontend
+    restart: unless-stopped
+    depends_on:
+      - auth-api
+      - bpr-api
+      - restaurant-api
+    networks:
+      - app
+      - edge
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1/"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+    deploy:
+      resources:
+        limits:
+          cpus: "0.5"
+          memory: 512M
+
+  caddy:
+    image: caddy:2-alpine
+    container_name: sbm-caddy
+    restart: unless-stopped
+    environment:
+      PUBLIC_DOMAIN: ${PUBLIC_DOMAIN:-104.155.34.193}
+      GROCERY_API_UPSTREAM: ${GROCERY_API_UPSTREAM:-10.50.0.250:8080}
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    depends_on:
+      - frontend
+    networks:
+      - edge
+    deploy:
+      resources:
+        limits:
+          cpus: "0.5"
+          memory: 512M
+
+  cash-close-reader:
+    image: ${IMAGE_REGISTRY:-europe-west1-docker.pkg.dev}/${IMAGE_NAMESPACE:?Set IMAGE_NAMESPACE}/sbm-cash-close-reader:${IMAGE_TAG:?Set IMAGE_TAG}
+    container_name: sbm-cash-close-reader
+    restart: unless-stopped
+    environment:
+      GOOGLE_CLOUD_PROJECT: ${GOOGLE_CLOUD_PROJECT:?Set GOOGLE_CLOUD_PROJECT}
+      GOOGLE_CLOUD_LOCATION: ${GOOGLE_CLOUD_LOCATION:-europe-west1}
+      VERTEX_MODEL_ID: ${VERTEX_MODEL_ID:-gemini-2.5-flash}
+    networks:
+      - app
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/health', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 1G
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+
+networks:
+  app:
+    driver: bridge
+  edge:
+    driver: bridge
+
+volumes:
+  auth-db-data:
+  bakery-db-data:
+  restaurant-db-data:
+  auth-data-protection-keys:
+  bakery-data-protection-keys:
+  caddy-data:
+  caddy-config:

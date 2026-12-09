@@ -1,0 +1,3 @@
+window.SBM_CONFIG = {
+  programUrl: "${SBM_PROGRAM_URL}"
+};
